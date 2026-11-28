@@ -1,18 +1,22 @@
 # gpu-oc
 
-用于 Windows x64 和 Linux x86-64 的 NVIDIA GPU 超频命令行工具。支持独立设置核心和显存的频率偏移、锁频和功耗上限，也支持在兼容的显卡上锁定 405 MHz 显存并保留高核心频率。工具动态加载 NVIDIA 驱动自带的 NVML 库，无需安装 .NET 或 CUDA Toolkit。
+English · [简体中文](README.zh-CN.md)
 
-## 使用
+A command-line tool for tuning NVIDIA GPUs on Windows x64 and Linux x86-64. Set core and memory clock offsets, lock each clock to a target frequency, and set the power limit. On supported GPUs, you can lock memory to **405 MHz** while keeping the core at a higher frequency under load.
 
-从仓库的 **Releases** 下载对应平台的压缩包并解压。Linux 发行包在 Ubuntu 22.04 x86-64 上构建。写入设置需要 Windows 管理员或 Linux root 权限。通过 WSL2 运行计算任务时，可以从 Windows 宿主机设置同一张物理显卡。
+The tool loads NVML from the installed NVIDIA driver. It runs without the CUDA Toolkit or a .NET runtime.
 
-以下数值来自 RTX 3080 的使用示例，请根据自己的显卡选择参数。在 Windows 管理员 PowerShell 中，先用 `--dry-run` 查看计划：
+## Usage
+
+Download and extract the archive for your platform from [GitHub Releases](https://github.com/xwell/gpu-oc/releases). Applying or resetting settings requires an elevated PowerShell on Windows or root privileges on Linux. For a workload running in WSL2, you can apply settings to the same GPU from the Windows host.
+
+The following RTX 3080 example sets a +150 MHz core offset, locks the core to 1800 MHz and memory to 405 MHz, and sets a 260 W power limit. Choose values appropriate for your GPU. Preview the settings first, then remove `--dry-run` to apply them.
 
 ```powershell
 .\gpu-oc.exe --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260 --dry-run
 ```
 
-去掉 `--dry-run` 应用设置。Linux 示例：
+On Linux, run these commands to apply the settings, check the clocks under load, and restore defaults when finished.
 
 ```sh
 sudo ./gpu-oc --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260
@@ -20,40 +24,48 @@ sudo ./gpu-oc --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock
 sudo ./gpu-oc --gpu 0 --oc-reset
 ```
 
-| 参数 | 作用 |
+| Option | Description |
 | --- | --- |
-| `--gpu INDEX` | NVML 显卡索引，默认 0。可用 `nvidia-smi -L` 查看 |
-| `--core-clock-offset MHz`、`--mem-clock-offset MHz` | 设置有符号频率偏移 |
-| `--core-clock-lock MHz`、`--mem-clock-lock MHz` | 指定核心或显存的绝对目标频率 |
-| `--power-limit W` | 设置功耗上限，单位为瓦 |
-| `--dry-run` | 读取驱动能力并预览设置或恢复操作 |
-| `--check-memory-clock MHz` | 独立的只读命令，检查实时显存频率，同时打印实时核心频率 |
-| `--oc-reset` | 解除锁频，恢复本工具保存的显存档位，将受管理的偏移归零，并恢复驱动默认功耗上限 |
+| `--gpu INDEX` | Select a GPU by NVML index. Defaults to 0. Use `nvidia-smi -L` to list GPUs. |
+| `--core-clock-offset MHz`, `--mem-clock-offset MHz` | Set a signed offset for the core or memory clock. |
+| `--core-clock-lock MHz`, `--mem-clock-lock MHz` | Set an absolute target frequency for the core or memory clock. |
+| `--power-limit W` | Set the board power limit in watts. |
+| `--dry-run` | Preview a tuning or reset operation. |
+| `--check-memory-clock MHz` | Check the live memory clock and print the core clock measured in the same sample. Use as a standalone, read-only command. |
+| `--oc-reset` | Unlock both clocks, restore any saved memory performance-state entry, clear the offsets managed by the tool, and restore the driver's default power limit. |
 
-退出码 0 表示命令成功，1 表示参数、驱动或恢复错误，2 表示采样期间没有观察到请求的频率。部分设置成功后遇到错误，先查看输出，需要恢复时执行 `--oc-reset`。
+Exit code `0` indicates success. Code `1` indicates an argument, driver, or recovery error. Code `2` means the requested frequency was not observed during sampling. If a command fails after applying some settings, review its output and use `--oc-reset` to restore defaults.
 
-### 405 MHz 与恢复记录
+### 405 MHz memory and recovery
 
-405 MHz 模式会检查驱动的性能档位，核对频率布局，并在需要时改写支持高核心频率的档位。该路径依赖 NVIDIA 驱动的内部接口，兼容性取决于显卡和驱动版本。在 Windows 和原生 Linux 上均有用户真机测试。验证 405 MHz 时应在有计算负载的情况下同时查看核心频率，空闲显卡也可能显示 405 MHz。
+An idle GPU can report 405 MHz memory while its core is also running at a low frequency. To verify a high-core, low-memory configuration, check **both** clock readings while a compute workload is running.
 
-改写前，工具按 GPU UUID 保存原值，Windows 路径为 `%ProgramData%\GpuOc`，Linux 路径为 `/var/lib/GpuOc`。恢复完成前请保留对应的 `.state` 文件。
+The 405 MHz path checks the driver's performance-state table and, when needed, adjusts the memory entry for a state that supports higher core clocks. It uses internal NVIDIA driver interfaces, so support depends on the GPU and driver version. Users have tested this mode on physical GPUs under Windows and native Linux.
 
-## 从源码构建
+Before changing the entry, gpu-oc saves its original values in a `.state` file identified by GPU UUID. Windows stores the file in `%ProgramData%\GpuOc` and Linux uses `/var/lib/GpuOc`. Keep the file until `--oc-reset` completes.
 
-- **Windows**：安装带 x64 C/C++ 工具的 Visual Studio 2022 或 Build Tools，在仓库根目录运行 `cmd /c scripts\build-windows.cmd`。
-- **Linux x86-64**：安装 GCC 或兼容的 C11 编译器，运行 `sh scripts/build-linux.sh`。
+## Build from source
 
-生成文件位于 `build/`，运行 `--help` 可以在没有 NVIDIA GPU 的机器上检查命令行入口。
+Run the build script from the repository root.
 
-## 发布
+- **Windows x64** — Install Visual Studio 2022 or Build Tools with the x64 C/C++ toolchain. Run `cmd /c scripts\build-windows.cmd`.
+- **Linux x86-64** — Install GCC or a compatible C11 compiler. Run `sh scripts/build-linux.sh`. Linux release binaries are built on Ubuntu 22.04.
 
-分支推送、Pull Request 和手动触发会构建两个平台并检查命令行入口。将版本标签推送到 GitHub 后，工作流会在两个构建都成功时创建 Release，附上 Windows ZIP、Linux tar.gz 和 `SHA256SUMS.txt`。例如：
+The executable is written to `build/`. You can run it with `--help` on a machine without an NVIDIA GPU.
+
+## Releases
+
+GitHub Actions builds both platforms and checks the CLI on branch pushes, pull requests, and manual runs. To publish a release, push a version tag.
 
 ```sh
 git tag v1.0.0
 git push origin v1.0.0
 ```
 
-带连字符的版本标签（例如 `v1.0.0-rc.1`）会标记为预发布。仓库需启用 GitHub Actions，并允许发布作业使用 `contents: write`。Linux 下可把校验文件与下载的压缩包放在同一目录，运行 `sha256sum --ignore-missing -c SHA256SUMS.txt`。
+After both builds pass, the release job publishes the Windows ZIP, Linux tar.gz, and `SHA256SUMS.txt`. Tags containing a hyphen, such as `v1.0.0-rc.1`, are marked as prereleases. The repository must have GitHub Actions enabled and allow the release job to use `contents: write`.
 
-采用 [MIT 许可证](LICENSE)。
+To verify a download on Linux, place the archive and checksum file in the same directory and run `sha256sum --ignore-missing -c SHA256SUMS.txt`.
+
+## License
+
+[MIT](LICENSE)

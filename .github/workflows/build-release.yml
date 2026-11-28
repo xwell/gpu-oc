@@ -49,13 +49,13 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist
-          tar -czf dist/gpu-oc-linux-x64.tar.gz LICENSE README.md -C build gpu-oc
+          tar -czf dist/gpu-oc-linux-x64.tar.gz LICENSE README.md README.zh-CN.md -C build gpu-oc
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path build/gpu-oc.exe, LICENSE, README.md -DestinationPath dist/gpu-oc-windows-x64.zip
+          Compress-Archive -Path build/gpu-oc.exe, LICENSE, README.md, README.zh-CN.md -DestinationPath dist/gpu-oc-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
           name: gpu-oc-${{ matrix.platform }}
