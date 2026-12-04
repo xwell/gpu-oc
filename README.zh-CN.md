@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-用于 Windows x64 和 Linux x86-64 的 NVIDIA GPU 超频命令行工具。支持独立设置核心和显存的频率偏移、锁频和功耗上限，也支持在兼容的显卡上锁定 405 MHz 显存并保留高核心频率。工具动态加载 NVIDIA 驱动自带的 NVML 库，无需安装 .NET 或 CUDA Toolkit。
+用于 Windows x64 和 Linux x86-64 的 NVIDIA GPU 超频与监控命令行工具。支持单卡及多卡独立设置核心和显存的频率偏移、锁频、功耗上限、固定或目标温度风扇转速，以及查看显卡实时状态，也支持在兼容的显卡上锁定 405 MHz 显存并保留高核心频率。工具动态加载 NVIDIA 驱动自带的 NVML 库，无需安装 .NET 或 CUDA Toolkit。
 
 ## 使用
 
@@ -11,26 +11,39 @@
 以下数值来自 RTX 3080 的使用示例，请根据自己的显卡选择参数。在 Windows 管理员 PowerShell 中，先用 `--dry-run` 查看计划：
 
 ```powershell
-.\gpu-oc.exe --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260 --dry-run
+.\gpu-oc.exe --gpu-id 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260 --fan-speed t:60[25-75] --dry-run
 ```
 
 去掉 `--dry-run` 应用设置。Linux 示例：
 
 ```sh
-sudo ./gpu-oc --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260
-./gpu-oc --gpu 0 --check-memory-clock 405
-sudo ./gpu-oc --gpu 0 --oc-reset
+# 单卡或多卡逗号分隔超频
+sudo ./gpu-oc --gpu-id 0,1 --core-clock-offset 150,150 --core-clock-lock 1410,1410 --mem-clock-offset 500,-100 --mem-clock-lock 5001,405 --power-limit 220,260 --fan-speed 60,t:60[25-75]
+
+# 不指定 --gpu-id：单元素应用到所有显卡；n 个元素依次应用到 GPU 0..n-1
+sudo ./gpu-oc --core-clock-offset 150 --power-limit 230
+
+# 显示显卡信息（单次或配合 -l 定时刷新）
+./gpu-oc --gpu-info
+./gpu-oc --gpu-info -l 2
+
+# 检查频率与恢复默认
+./gpu-oc --gpu-id 0 --check-memory-clock 405
+sudo ./gpu-oc --oc-reset
 ```
 
 | 参数 | 作用 |
 | --- | --- |
-| `--gpu INDEX` | NVML 显卡索引，默认 0。可用 `nvidia-smi -L` 查看 |
-| `--core-clock-offset MHz`、`--mem-clock-offset MHz` | 设置有符号频率偏移 |
-| `--core-clock-lock MHz`、`--mem-clock-lock MHz` | 指定核心或显存的绝对目标频率 |
-| `--power-limit W` | 设置功耗上限，单位为瓦 |
+| `--gpu-id INDEX[,INDEX...]` | NVML 显卡索引，支持英文逗号分隔多张显卡。不指定时：超频参数只有 1 个元素则应用到所有显卡，有 `n` 个元素则依次应用到 `GPU 0..n-1`。指定时，`--gpu-id` 数量必须与每个超频参数的元素数量一致 |
+| `--core-clock-offset MHz,...`、`--mem-clock-offset MHz,...` | 设置有符号频率偏移，多卡以英文逗号分隔 |
+| `--core-clock-lock MHz,...`、`--mem-clock-lock MHz,...` | 指定核心或显存的绝对目标频率，多卡以英文逗号分隔 |
+| `--power-limit W,...` | 设置功耗上限，单位为瓦，多卡以英文逗号分隔 |
+| `--fan-speed SPEC,...` | 设置风扇转速：固定百分比 `0..100`（如 `50`）、`auto`，或目标温度 `t:TEMP[MIN-MAX]`（如 `t:60[25-75]` 表示核心 60℃ 目标，转速范围 25%–75%，通过后台控制器自动调节） |
+| `--gpu-info` | 列出显卡信息：ID、名称、空闲显存（GB）、总显存（GB）、核心频率（含偏移标注）、显存频率（含偏移标注）、风扇转速、功耗、温度（热点/核心/显存） |
+| `-l [SECONDS]` | 与 `--gpu-info` 组合定时刷新（类似 `nvidia-smi -l`），省略秒数时默认 5 秒 |
 | `--dry-run` | 读取驱动能力并预览设置或恢复操作 |
-| `--check-memory-clock MHz` | 独立的只读命令，检查实时显存频率，同时打印实时核心频率 |
-| `--oc-reset` | 解除锁频，恢复本工具保存的显存档位，将受管理的偏移归零，并恢复驱动默认功耗上限 |
+| `--check-memory-clock MHz[,MHz...]` | 独立的只读命令，检查实时显存频率，同时打印实时核心频率 |
+| `--oc-reset` | 停止后台温控风扇进程、恢复自动风扇、解除锁频、恢复本工具保存的显存档位、将受管理的偏移归零，并恢复驱动默认功耗上限 |
 
 退出码 0 表示命令成功，1 表示参数、驱动或恢复错误，2 表示采样期间没有观察到请求的频率。部分设置成功后遇到错误，先查看输出，需要恢复时执行 `--oc-reset`。
 

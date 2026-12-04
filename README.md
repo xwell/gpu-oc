@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-A command-line tool for tuning NVIDIA GPUs on Windows x64 and Linux x86-64. Set core and memory clock offsets, lock each clock to a target frequency, and set the power limit. On supported GPUs, you can lock memory to **405 MHz** while keeping the core at a higher frequency under load.
+A command-line tool for tuning and monitoring NVIDIA GPUs on Windows x64 and Linux x86-64. Set core and memory clock offsets, lock each clock to a target frequency, set the power limit, configure fixed or target-temperature fan speed, and inspect live GPU telemetry. On supported GPUs, you can lock memory to **405 MHz** while keeping the core at a higher frequency under load.
 
 The tool loads NVML from the installed NVIDIA driver. It runs without the CUDA Toolkit or a .NET runtime.
 
@@ -10,29 +10,42 @@ The tool loads NVML from the installed NVIDIA driver. It runs without the CUDA T
 
 Download and extract the archive for your platform from [GitHub Releases](https://github.com/xwell/gpu-oc/releases). Applying or resetting settings requires an elevated PowerShell on Windows or root privileges on Linux. For a workload running in WSL2, you can apply settings to the same GPU from the Windows host.
 
-The following RTX 3080 example sets a +150 MHz core offset, locks the core to 1800 MHz and memory to 405 MHz, and sets a 260 W power limit. Choose values appropriate for your GPU. Preview the settings first, then remove `--dry-run` to apply them.
+The following RTX 3080 example sets a +150 MHz core offset, locks the core to 1800 MHz and memory to 405 MHz, sets a 260 W power limit, and sets a target-temperature fan policy (`t:60[25-75]`). Choose values appropriate for your GPU. Preview the settings first, then remove `--dry-run` to apply them.
 
 ```powershell
-.\gpu-oc.exe --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260 --dry-run
+.\gpu-oc.exe --gpu-id 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260 --fan-speed t:60[25-75] --dry-run
 ```
 
-On Linux, run these commands to apply the settings, check the clocks under load, and restore defaults when finished.
+On Linux, run these commands to apply settings (including multi-GPU comma-separated lists), inspect GPU info, check clocks under load, and restore defaults when finished.
 
 ```sh
-sudo ./gpu-oc --gpu 0 --core-clock-offset 150 --core-clock-lock 1800 --mem-clock-lock 405 --power-limit 260
-./gpu-oc --gpu 0 --check-memory-clock 405
-sudo ./gpu-oc --gpu 0 --oc-reset
+# Single or multi-GPU tuning (comma-separated)
+sudo ./gpu-oc --gpu-id 0,1 --core-clock-offset 150,150 --core-clock-lock 1410,1410 --mem-clock-offset 500,-100 --mem-clock-lock 5001,405 --power-limit 220,260 --fan-speed 60,t:60[25-75]
+
+# Omit --gpu-id: 1 value applies to all GPUs; n values apply to GPU 0..n-1
+sudo ./gpu-oc --core-clock-offset 150 --power-limit 230
+
+# Show GPU telemetry (once, or loop every N seconds with -l)
+./gpu-oc --gpu-info
+./gpu-oc --gpu-info -l 2
+
+# Check clocks and reset defaults
+./gpu-oc --gpu-id 0 --check-memory-clock 405
+sudo ./gpu-oc --oc-reset
 ```
 
 | Option | Description |
 | --- | --- |
-| `--gpu INDEX` | Select a GPU by NVML index. Defaults to 0. Use `nvidia-smi -L` to list GPUs. |
-| `--core-clock-offset MHz`, `--mem-clock-offset MHz` | Set a signed offset for the core or memory clock. |
-| `--core-clock-lock MHz`, `--mem-clock-lock MHz` | Set an absolute target frequency for the core or memory clock. |
-| `--power-limit W` | Set the board power limit in watts. |
-| `--dry-run` | Preview a tuning or reset operation. |
-| `--check-memory-clock MHz` | Check the live memory clock and print the core clock measured in the same sample. Use as a standalone, read-only command. |
-| `--oc-reset` | Unlock both clocks, restore any saved memory performance-state entry, clear the offsets managed by the tool, and restore the driver's default power limit. |
+| `--gpu-id INDEX[,INDEX...]` | Select one or more GPUs by comma-separated NVML index. When omitted: a single parameter value applies to all GPUs, and `n` comma-separated values apply to GPU `0..n-1`. When specified, the number of GPU IDs must match the element count of each tuning parameter. |
+| `--core-clock-offset MHz,...`, `--mem-clock-offset MHz,...` | Set signed frequency offsets for core or memory clocks (comma-separated for multiple GPUs). |
+| `--core-clock-lock MHz,...`, `--mem-clock-lock MHz,...` | Set absolute target frequencies for core or memory clocks (comma-separated for multiple GPUs). |
+| `--power-limit W,...` | Set board power limits in watts (comma-separated for multiple GPUs). |
+| `--fan-speed SPEC,...` | Set fan speed per GPU: fixed percentage `0..100` (e.g. `50`), `auto`, or target core temperature `t:TEMP[MIN-MAX]` (e.g. `t:60[25-75]` targets 60 °C core within 25%–75% fan speed via a background controller). |
+| `--gpu-info` | Display a table of GPUs with `ID`, `Name`, `Free` (GB), `Total` (GB), `Core (MHz)` (with active offset), `Mem (MHz)` (with active offset), `Fan`, `Power`, and `Temps` (`hot`, `core`, `mem`). |
+| `-l [SECONDS]` | Used with `--gpu-info` to refresh periodically until Ctrl+C (defaults to 5 seconds when `SECONDS` is omitted). |
+| `--dry-run` | Preview a tuning or reset operation without modifying GPU state. |
+| `--check-memory-clock MHz[,MHz...]` | Check live memory clock(s) and print the core clock measured in the same sample. Standalone, read-only command. |
+| `--oc-reset` | Stop any background fan controller, restore default fan control, unlock both clocks, restore any saved memory performance-state entry, clear managed offsets, and restore default power limits. |
 
 Exit code `0` indicates success. Code `1` indicates an argument, driver, or recovery error. Code `2` means the requested frequency was not observed during sampling. If a command fails after applying some settings, review its output and use `--oc-reset` to restore defaults.
 
