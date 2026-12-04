@@ -1115,6 +1115,7 @@ static void format_clock_col(U mhz, bool has_clk, bool has_off, int off, char *b
 
 static int print_gpu_info_once(const U *gpu_ids, int count, bool show_timestamp) {
     static InfoRow rows[MAX_GPUS];
+    int ok_count = 0;
     if (show_timestamp) {
         time_t now = time(NULL);
         struct tm *tm_now = localtime(&now);
@@ -1124,12 +1125,23 @@ static int print_gpu_info_once(const U *gpu_ids, int count, bool show_timestamp)
         printf("[%s]\n", ts);
     }
     for (int i = 0; i < count; ++i) {
-        Device dev = NULL;
-        if (checked(DeviceGetHandleByIndex_v2(gpu_ids[i], &dev), "GPU index"))
-            return 1;
         InfoRow *r = &rows[i];
         memset(r, 0, sizeof(*r));
         snprintf(r->id, sizeof(r->id), "%u", gpu_ids[i]);
+        Device dev = NULL;
+        int hrc = DeviceGetHandleByIndex_v2(gpu_ids[i], &dev);
+        if (hrc) {
+            snprintf(r->name, sizeof(r->name), "Unavailable (%s)", ErrorString(hrc));
+            snprintf(r->mem_free, sizeof(r->mem_free), "N/A");
+            snprintf(r->mem_total, sizeof(r->mem_total), "N/A");
+            snprintf(r->core, sizeof(r->core), "N/A");
+            snprintf(r->mem, sizeof(r->mem), "N/A");
+            snprintf(r->fan, sizeof(r->fan), "N/A");
+            snprintf(r->power, sizeof(r->power), "N/A");
+            snprintf(r->temps, sizeof(r->temps), "N/A");
+            continue;
+        }
+        ++ok_count;
         if (!DeviceGetName || DeviceGetName(dev, r->name, sizeof(r->name)) != 0)
             snprintf(r->name, sizeof(r->name), "Unknown GPU");
 
@@ -1231,7 +1243,7 @@ static int print_gpu_info_once(const U *gpu_ids, int count, bool show_timestamp)
     if (show_timestamp)
         putchar('\n');
     fflush(stdout);
-    return 0;
+    return ok_count == 0 ? 1 : 0;
 }
 
 /* CLI parsing. */
@@ -1508,8 +1520,11 @@ static int resolve_targets(const Options *o, U total_gpus, U *gpu_ids, int *para
 }
 
 static int execute_gpu(const Options *o, U gpu_index, int pidx) {
-    if (checked(DeviceGetHandleByIndex_v2(gpu_index, &gpu), "GPU index"))
+    int hrc = DeviceGetHandleByIndex_v2(gpu_index, &gpu);
+    if (hrc) {
+        fprintf(stderr, "GPU %u: %s (%d)\n", gpu_index, ErrorString(hrc), hrc);
         return 1;
+    }
     preview = o->has[DRY];
     printf("GPU %u%s\n", gpu_index, preview ? " (dry run)" : "");
     if (o->has[CHECK])
@@ -1629,8 +1644,11 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
 }
 
 static int prevalidate_gpu(const Options *o, U gpu_index, int pidx) {
-    if (checked(DeviceGetHandleByIndex_v2(gpu_index, &gpu), "GPU index"))
+    int hrc = DeviceGetHandleByIndex_v2(gpu_index, &gpu);
+    if (hrc) {
+        fprintf(stderr, "GPU %u: %s (%d)\n", gpu_index, ErrorString(hrc), hrc);
         return 1;
+    }
     if (o->has[POWER]) {
         U min, max;
         if (checked(DeviceGetPowerManagementLimitConstraints(gpu, &min, &max), "Power limits"))
@@ -1687,12 +1705,16 @@ static int execute(const Options *o) {
     }
 
     int final_status = 0;
+    bool continue_on_error = o->has[RESET] || o->has[CHECK] || o->has[DRY];
     for (int i = 0; i < target_n; ++i) {
         int rc = execute_gpu(o, gpu_ids[i], param_idx[i]);
-        if (rc == 1)
-            return 1;
-        if (rc != 0 && final_status == 0)
+        if (rc == 1) {
+            final_status = 1;
+            if (!continue_on_error)
+                return 1;
+        } else if (rc != 0 && final_status == 0) {
             final_status = rc;
+        }
     }
     return final_status;
 }
@@ -1721,7 +1743,7 @@ int main(int argc, char **argv) {
     if (parse(argc, argv, &o) || load_driver() || checked(Init_v2(), "Initialize NVML"))
         return 1;
     int status = execute(&o);
-    if (status && !o.has[DRY] && !o.has[CHECK] && !o.has[GPU_INFO])
+    if (status && !o.has[DRY] && !o.has[CHECK] && !o.has[GPU_INFO] && !o.has[RESET])
         fputs("Review previous settings; use --oc-reset to recover.\n", stderr);
     Shutdown();
     return status;
