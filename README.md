@@ -36,7 +36,7 @@ sudo ./gpu-oc --oc-reset
 
 | Option | Description |
 | --- | --- |
-| `--gpu-id INDEX[,INDEX...]` | Select one or more GPUs by comma-separated NVML index. When omitted: a single parameter value applies to all GPUs, and `n` comma-separated values apply to GPU `0..n-1`. When specified, the number of GPU IDs must match the element count of each tuning parameter. |
+| `--gpu-id INDEX[,INDEX...]` | Select one or more GPUs by comma-separated NVML index. When omitted: a single parameter value applies to all GPUs, and `n` comma-separated values apply to GPU `0..n-1`. When specified, each tuning parameter may provide either `1` value (broadcast to all selected GPUs) or `N` values matching `--gpu-id`. Use `x`/`X` or an empty slot (e.g. `5001,x` or `,150`) to skip a parameter on a specific GPU. |
 | `--core-clock-offset MHz,...`, `--mem-clock-offset MHz,...` | Set signed frequency offsets for core or memory clocks (comma-separated for multiple GPUs). |
 | `--core-clock-lock MHz,...`, `--mem-clock-lock MHz,...` | Set absolute target frequencies for core or memory clocks (comma-separated for multiple GPUs). |
 | `--power-limit W,...` | Set board power limits in watts (comma-separated for multiple GPUs). |

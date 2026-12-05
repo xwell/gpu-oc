@@ -1278,9 +1278,34 @@ typedef struct {
     bool has[COUNT];
     int count[COUNT];
     int vals[COUNT][MAX_GPUS];
+    bool skip[COUNT][MAX_GPUS];
     FanSpec fans[MAX_GPUS];
     int loop_sec;
 } Options;
+
+static bool is_skip_token(const char *s) {
+    return !s || !s[0] || ((s[0] == 'x' || s[0] == 'X') && s[1] == '\0');
+}
+
+static bool param_active(const Options *o, int k, int pidx, int *out_val) {
+    if (!o->has[k] || o->count[k] <= 0)
+        return false;
+    int idx = (o->count[k] == 1) ? 0 : pidx;
+    if (o->skip[k][idx])
+        return false;
+    if (out_val)
+        *out_val = o->vals[k][idx];
+    return true;
+}
+
+static const FanSpec *param_active_fan(const Options *o, int pidx) {
+    if (!o->has[FAN_SPEED] || o->count[FAN_SPEED] <= 0)
+        return NULL;
+    int idx = (o->count[FAN_SPEED] == 1) ? 0 : pidx;
+    if (o->skip[FAN_SPEED][idx] || o->fans[idx].mode == FAN_NONE)
+        return NULL;
+    return &o->fans[idx];
+}
 
 static bool parse_int_token(const char *s, int *out) {
     if (!s || !*s)
@@ -1347,30 +1372,45 @@ static bool parse_fan_token(const char *s, FanSpec *out) {
 static int parse_int_list(const char *arg, int k, Options *o) {
     if (!arg || !*arg)
         return fail("Missing integer argument.");
+    bool allow_skip = (k >= POWER && k <= MEMORY_LOCK);
     const char *p = arg;
     int n = 0;
     while (true) {
         const char *comma = strchr(p, ',');
         size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        if (len == 0 || len >= 64)
+        if (len >= 64)
             return fail("Invalid integer argument.");
         if (n >= MAX_GPUS)
             return fail("Too many comma-separated values.");
-        char tok[64];
-        memcpy(tok, p, len);
-        tok[len] = '\0';
-        int v = 0;
-        if (!parse_int_token(tok, &v))
-            return fail("Invalid integer argument.");
-        if ((k == GPU_ID && v < 0) ||
-            (k != GPU_ID && k != CORE_OFFSET && k != MEMORY_OFFSET && v <= 0))
-            return fail("Invalid integer argument.");
-        if (k == GPU_ID) {
-            for (int j = 0; j < n; ++j)
-                if (o->vals[k][j] == v)
-                    return fail("Duplicate GPU index in --gpu-id.");
+        if (len == 0) {
+            if (!allow_skip)
+                return fail("Invalid integer argument.");
+            o->skip[k][n++] = true;
+        } else {
+            char tok[64];
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            if (allow_skip && is_skip_token(tok)) {
+                o->skip[k][n++] = true;
+            } else {
+                int v = 0;
+                if (!parse_int_token(tok, &v))
+                    return fail(allow_skip
+                                    ? "Invalid integer argument (use 'x'/'X' or empty slot to skip a GPU)."
+                                    : "Invalid integer argument.");
+                if ((k == GPU_ID && v < 0) ||
+                    (k != GPU_ID && k != CORE_OFFSET && k != MEMORY_OFFSET && v <= 0))
+                    return fail(allow_skip
+                                    ? "Invalid integer argument (value must be > 0; use 'x'/'X' or empty slot to skip)."
+                                    : "Invalid integer argument.");
+                if (k == GPU_ID) {
+                    for (int j = 0; j < n; ++j)
+                        if (o->vals[k][j] == v)
+                            return fail("Duplicate GPU index in --gpu-id.");
+                }
+                o->vals[k][n++] = v;
+            }
         }
-        o->vals[k][n++] = v;
         if (!comma)
             break;
         p = comma + 1;
@@ -1387,16 +1427,28 @@ static int parse_fan_list(const char *arg, Options *o) {
     while (true) {
         const char *comma = strchr(p, ',');
         size_t len = comma ? (size_t)(comma - p) : strlen(p);
-        if (len == 0 || len >= 64)
-            return fail("Invalid fan speed argument (expected 0..100, auto, or t:TEMP[MIN-MAX]).");
+        if (len >= 64)
+            return fail("Invalid fan speed argument (expected 0..100, auto, t:TEMP[MIN-MAX], or x/empty to skip).");
         if (n >= MAX_GPUS)
             return fail("Too many comma-separated values.");
-        char tok[64];
-        memcpy(tok, p, len);
-        tok[len] = '\0';
-        if (!parse_fan_token(tok, &o->fans[n]))
-            return fail("Invalid fan speed argument (expected 0..100, auto, or t:TEMP[MIN-MAX]).");
-        ++n;
+        if (len == 0) {
+            o->skip[FAN_SPEED][n] = true;
+            o->fans[n].mode = FAN_NONE;
+            ++n;
+        } else {
+            char tok[64];
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            if (is_skip_token(tok)) {
+                o->skip[FAN_SPEED][n] = true;
+                o->fans[n].mode = FAN_NONE;
+                ++n;
+            } else {
+                if (!parse_fan_token(tok, &o->fans[n]))
+                    return fail("Invalid fan speed argument (expected 0..100, auto, t:TEMP[MIN-MAX], or x/empty to skip).");
+                ++n;
+            }
+        }
         if (!comma)
             break;
         p = comma + 1;
@@ -1438,15 +1490,17 @@ static int parse(int argc, char **argv, Options *o) {
     }
 
     bool tune = false;
-    int tune_count = 0;
+    int multi_count = 0;
     for (int i = POWER; i <= FAN_SPEED; ++i) {
         if (!o->has[i])
             continue;
         tune = true;
-        if (tune_count == 0)
-            tune_count = o->count[i];
-        else if (o->count[i] != tune_count)
-            return fail("All overclocking parameters must have the same number of elements.");
+        if (o->count[i] > 1) {
+            if (multi_count == 0)
+                multi_count = o->count[i];
+            else if (o->count[i] != multi_count)
+                return fail("All multi-GPU overclocking parameters must have the same number of elements (or 1 to apply to all GPUs).");
+        }
     }
     int mode_count = (int)tune + (int)o->has[CHECK] + (int)o->has[RESET] + (int)o->has[GPU_INFO];
     if (mode_count != 1)
@@ -1456,9 +1510,9 @@ static int parse(int argc, char **argv, Options *o) {
     if (o->has[LOOP] && !o->has[GPU_INFO])
         return fail("-l can only be used with --gpu-info.");
     if (o->has[GPU_ID]) {
-        if (tune && o->count[GPU_ID] != tune_count)
+        if (tune && multi_count > 0 && o->count[GPU_ID] != multi_count)
             return fail("Number of --gpu-id entries does not match overclocking parameter count.");
-        if (o->has[CHECK] && o->count[GPU_ID] != o->count[CHECK])
+        if (o->has[CHECK] && o->count[CHECK] > 1 && o->count[GPU_ID] != o->count[CHECK])
             return fail("Number of --gpu-id entries does not match --check-memory-clock count.");
     }
     return 0;
@@ -1475,10 +1529,8 @@ static int resolve_targets(const Options *o, U total_gpus, U *gpu_ids, int *para
         param_count = o->count[CHECK];
     } else {
         for (int i = POWER; i <= FAN_SPEED; ++i) {
-            if (o->has[i]) {
+            if (o->has[i] && o->count[i] > param_count)
                 param_count = o->count[i];
-                break;
-            }
         }
     }
 
@@ -1528,39 +1580,53 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
     preview = o->has[DRY];
     printf("GPU %u%s\n", gpu_index, preview ? " (dry run)" : "");
     if (o->has[CHECK])
-        return check_clock(o->vals[CHECK][pidx], 0);
-    if (prepare_files())
-        return 1;
+        return check_clock(o->vals[CHECK][o->count[CHECK] == 1 ? 0 : pidx], 0);
     if (o->has[RESET]) {
+        if (prepare_files())
+            return 1;
         int rc = reset();
         release_lock();
         return rc;
     }
 
+    int v_power = 0, v_coff = 0, v_moff = 0, v_clock = 0, v_mlock = 0;
+    bool has_power = param_active(o, POWER, pidx, &v_power);
+    bool has_coff  = param_active(o, CORE_OFFSET, pidx, &v_coff);
+    bool has_moff  = param_active(o, MEMORY_OFFSET, pidx, &v_moff);
+    bool has_clock = param_active(o, CORE_LOCK, pidx, &v_clock);
+    bool has_mlock = param_active(o, MEMORY_LOCK, pidx, &v_mlock);
+    const FanSpec *fs = param_active_fan(o, pidx);
+    if (!has_power && !has_coff && !has_moff && !has_clock && !has_mlock && !fs) {
+        puts("(skipped)");
+        return 0;
+    }
+
+    if (prepare_files())
+        return 1;
+
     U mw = 0;
-    if (o->has[POWER]) {
+    if (has_power) {
         U min, max;
         if (checked(DeviceGetPowerManagementLimitConstraints(gpu, &min, &max), "Power limits")) {
             release_lock();
             return 1;
         }
-        uint64_t requested = (uint64_t)o->vals[POWER][pidx] * 1000;
+        uint64_t requested = (uint64_t)v_power * 1000;
         if (requested < min || requested > max) {
             release_lock();
             return fail("Power outside driver limits.");
         }
         mw = (U)requested;
     }
-    if (o->has[CORE_OFFSET] && offset(0, o->vals[CORE_OFFSET][pidx], false)) {
+    if (has_coff && offset(0, v_coff, false)) {
         release_lock();
         return 1;
     }
-    if (o->has[MEMORY_OFFSET] && offset(2, o->vals[MEMORY_OFFSET][pidx], false)) {
+    if (has_moff && offset(2, v_moff, false)) {
         release_lock();
         return 1;
     }
-    if (o->has[FAN_SPEED]) {
-        const FanSpec *fs = &o->fans[pidx];
+    if (fs) {
         if ((fs->mode == FAN_FIXED || fs->mode == FAN_TARGET_TEMP) && !DeviceSetFanSpeed_v2) {
             release_lock();
             return fail("Fan speed API unavailable.");
@@ -1576,22 +1642,21 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
             release_lock();
             return 1;
         }
-        if (o->has[CORE_OFFSET] && offset(0, o->vals[CORE_OFFSET][pidx], true)) {
+        if (has_coff && offset(0, v_coff, true)) {
             release_lock();
             return 1;
         }
-        if (o->has[MEMORY_OFFSET] && offset(2, o->vals[MEMORY_OFFSET][pidx], true)) {
+        if (has_moff && offset(2, v_moff, true)) {
             release_lock();
             return 1;
         }
-        if (o->has[CORE_LOCK] &&
-            clock_limit(false, (U)o->vals[CORE_LOCK][pidx], (U)o->vals[CORE_LOCK][pidx])) {
+        if (has_clock && clock_limit(false, (U)v_clock, (U)v_clock)) {
             release_lock();
             return 1;
         }
     }
-    if (o->has[MEMORY_LOCK]) {
-        U mem = (U)o->vals[MEMORY_LOCK][pidx];
+    if (has_mlock) {
+        U mem = (U)v_mlock;
         if (prepare_memory(mem)) {
             release_lock();
             return 1;
@@ -1603,68 +1668,76 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
             return 1;
         }
     }
-    if (o->has[FAN_SPEED]) {
-        const FanSpec *fs = &o->fans[pidx];
-        if (!preview) {
-            if (fs->mode == FAN_FIXED) {
-                stop_fan_daemon(uuid);
-                if (set_gpu_fan_speed(gpu, fs->speed, false)) {
-                    release_lock();
-                    return 1;
-                }
-            } else if (fs->mode == FAN_AUTO) {
-                stop_fan_daemon(uuid);
-                if (reset_gpu_fan_speed(gpu)) {
-                    release_lock();
-                    return 1;
-                }
-            } else if (fs->mode == FAN_TARGET_TEMP) {
-                if (start_fan_daemon(gpu_index, uuid, fs)) {
-                    release_lock();
-                    return 1;
-                }
+    if (fs && !preview) {
+        if (fs->mode == FAN_FIXED) {
+            stop_fan_daemon(uuid);
+            if (set_gpu_fan_speed(gpu, fs->speed, false)) {
+                release_lock();
+                return 1;
+            }
+        } else if (fs->mode == FAN_AUTO) {
+            stop_fan_daemon(uuid);
+            if (reset_gpu_fan_speed(gpu)) {
+                release_lock();
+                return 1;
+            }
+        } else if (fs->mode == FAN_TARGET_TEMP) {
+            if (start_fan_daemon(gpu_index, uuid, fs)) {
+                release_lock();
+                return 1;
             }
         }
     }
 
-    for (int i = POWER; i <= MEMORY_LOCK; ++i)
-        if (o->has[i])
-            printf("%s %d\n", names[i], o->vals[i][pidx]);
-    if (o->has[FAN_SPEED]) {
+    for (int i = POWER; i <= MEMORY_LOCK; ++i) {
+        int val = 0;
+        if (param_active(o, i, pidx, &val))
+            printf("%s %d\n", names[i], val);
+    }
+    if (fs) {
         char fbuf[48];
-        format_fan_spec(&o->fans[pidx], fbuf, sizeof(fbuf));
+        format_fan_spec(fs, fbuf, sizeof(fbuf));
         printf("%s %s\n", names[FAN_SPEED], fbuf);
     }
 
     int rc = 0;
-    if (!preview && o->has[MEMORY_LOCK])
-        rc = check_clock(o->vals[MEMORY_LOCK][pidx], o->has[CORE_LOCK] ? o->vals[CORE_LOCK][pidx] : 0);
+    if (!preview && has_mlock)
+        rc = check_clock(v_mlock, has_clock ? v_clock : 0);
     release_lock();
     return rc;
 }
 
 static int prevalidate_gpu(const Options *o, U gpu_index, int pidx) {
+    int v_power = 0, v_coff = 0, v_moff = 0, v_clock = 0, v_mlock = 0;
+    bool has_power = param_active(o, POWER, pidx, &v_power);
+    bool has_coff  = param_active(o, CORE_OFFSET, pidx, &v_coff);
+    bool has_moff  = param_active(o, MEMORY_OFFSET, pidx, &v_moff);
+    bool has_clock = param_active(o, CORE_LOCK, pidx, &v_clock);
+    bool has_mlock = param_active(o, MEMORY_LOCK, pidx, &v_mlock);
+    const FanSpec *fs = param_active_fan(o, pidx);
+    if (!has_power && !has_coff && !has_moff && !has_clock && !has_mlock && !fs)
+        return 0;
+
     int hrc = DeviceGetHandleByIndex_v2(gpu_index, &gpu);
     if (hrc) {
         fprintf(stderr, "GPU %u: %s (%d)\n", gpu_index, ErrorString(hrc), hrc);
         return 1;
     }
-    if (o->has[POWER]) {
+    if (has_power) {
         U min, max;
         if (checked(DeviceGetPowerManagementLimitConstraints(gpu, &min, &max), "Power limits"))
             return 1;
-        uint64_t requested = (uint64_t)o->vals[POWER][pidx] * 1000;
+        uint64_t requested = (uint64_t)v_power * 1000;
         if (requested < min || requested > max) {
             fprintf(stderr, "GPU %u: Power outside driver limits.\n", gpu_index);
             return 1;
         }
     }
-    if (o->has[CORE_OFFSET] && offset(0, o->vals[CORE_OFFSET][pidx], false))
+    if (has_coff && offset(0, v_coff, false))
         return 1;
-    if (o->has[MEMORY_OFFSET] && offset(2, o->vals[MEMORY_OFFSET][pidx], false))
+    if (has_moff && offset(2, v_moff, false))
         return 1;
-    if (o->has[FAN_SPEED]) {
-        const FanSpec *fs = &o->fans[pidx];
+    if (fs) {
         if ((fs->mode == FAN_FIXED || fs->mode == FAN_TARGET_TEMP) && !DeviceSetFanSpeed_v2)
             return fail("Fan speed API unavailable.");
         if (fs->mode == FAN_TARGET_TEMP && !DeviceGetTemperature)
@@ -1735,6 +1808,7 @@ int main(int argc, char **argv) {
              "gpu-oc [--gpu-id INDEX[,INDEX...]] --gpu-info [-l [SECONDS]]\n"
              "\n"
              "Fan speed SPEC: 0..100 (fixed %), auto, or t:TEMP[MIN-MAX] (e.g. t:60[25-75]).\n"
+             "Per-GPU skip: use x/X or an empty slot (e.g. --mem-clock-lock 5001,x or --core-clock-offset ,150).\n"
              "Without --gpu-id: 1 value applies to all GPUs; n values apply to GPU 0..n-1.\n"
              "Writes require administrator/root privileges.");
         return 0;
