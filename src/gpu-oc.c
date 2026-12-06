@@ -959,13 +959,14 @@ static int reset(void) {
     if (!preview) {
         stop_fan_daemon(uuid);
         error |= reset_gpu_fan_speed(gpu);
+        /* Clear clock offsets BEFORE unlocking clocks to avoid transient boost overshoot (Xid 13/31). */
+        error |= offset(0, 0, true);
+        error |= offset(2, 0, true);
         error |= clock_limit(false, 0, 0);
         error |= clock_limit(true, 0, 0);
     }
     error |= restore();
     if (!preview) {
-        error |= offset(0, 0, true);
-        error |= offset(2, 0, true);
         U mw;
         if (checked(DeviceGetPowerManagementDefaultLimit(gpu, &mw), "Read default power"))
             error = 1;
@@ -1642,15 +1643,17 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
             release_lock();
             return 1;
         }
+        /* Apply core clock lock BEFORE core offset so live-loaded GPUs never spike into
+           unstable unlocked boost points during OC application (prevents Xid 13/31). */
+        if (has_clock && clock_limit(false, (U)v_clock, (U)v_clock)) {
+            release_lock();
+            return 1;
+        }
         if (has_coff && offset(0, v_coff, true)) {
             release_lock();
             return 1;
         }
         if (has_moff && offset(2, v_moff, true)) {
-            release_lock();
-            return 1;
-        }
-        if (has_clock && clock_limit(false, (U)v_clock, (U)v_clock)) {
             release_lock();
             return 1;
         }
