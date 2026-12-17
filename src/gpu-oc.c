@@ -1653,10 +1653,6 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
             release_lock();
             return 1;
         }
-        if (has_moff && offset(2, v_moff, true)) {
-            release_lock();
-            return 1;
-        }
     }
     if (has_mlock) {
         U mem = (U)v_mlock;
@@ -1670,6 +1666,12 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
             release_lock();
             return 1;
         }
+    }
+    /* Apply memory clock offset AFTER memory clock lock so live-loaded GPUs do not
+       briefly apply a positive offset onto unlocked stock memory P-states. */
+    if (!preview && has_moff && offset(2, v_moff, true)) {
+        release_lock();
+        return 1;
     }
     if (fs && !preview) {
         if (fs->mode == FAN_FIXED) {
