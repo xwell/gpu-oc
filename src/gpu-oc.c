@@ -1670,6 +1670,11 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
     /* Apply memory clock offset AFTER memory clock lock so live-loaded GPUs do not
        briefly apply a positive offset onto unlocked stock memory P-states. */
     if (!preview && has_moff && offset(2, v_moff, true)) {
+        if (has_mlock) {
+            (void)clock_limit(true, 0, 0);
+            if (restore())
+                fprintf(stderr, "Recovery pending: %s\n", journal);
+        }
         release_lock();
         return 1;
     }
