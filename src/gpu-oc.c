@@ -505,6 +505,14 @@ static int resolve_record(U requested_mhz, bool *already_applied) {
 
 static int restore(void) { return resolve_record(0, NULL); }
 
+static bool has_journal(void) {
+    FILE *f = fopen(journal, "rb");
+    if (!f)
+        return false;
+    fclose(f);
+    return true;
+}
+
 static bool convert(U mhz, Domain d, U *khz) {
     uint64_t k = (uint64_t)mhz * 100000 / d.scale;
     if (!k || k > UINT32_MAX)
@@ -666,6 +674,33 @@ static int offset(int clock, int value, bool apply) {
             return fail("Offset readback mismatch.");
     }
     return 0;
+}
+static int clear_offset(int clock) {
+    if (!DeviceGetClockOffsets || !DeviceSetClockOffsets)
+        return fail("Offset API unavailable.");
+    int err = 0;
+    for (int state = 0; state <= 2; state += 2) {
+        Offset o = {(1u << 24) | sizeof(o), clock, state, 0, 0, 0};
+        if (checked(DeviceGetClockOffsets(gpu, &o), "Read offset")) {
+            err = 1;
+            continue;
+        }
+        if (o.value == 0)
+            continue;
+        if (0 < o.min || 0 > o.max) {
+            err |= fail("0 MHz offset outside driver limits.");
+            continue;
+        }
+        o.value = 0;
+        if (checked(DeviceSetClockOffsets(gpu, &o), "Clear offset") ||
+            checked(DeviceGetClockOffsets(gpu, &o), "Verify cleared offset")) {
+            err = 1;
+            continue;
+        }
+        if (o.value != 0)
+            err |= fail("Cleared offset readback mismatch.");
+    }
+    return err;
 }
 
 /* Fan control and target-temperature background daemon helpers. */
@@ -1572,6 +1607,70 @@ static int resolve_targets(const Options *o, U total_gpus, U *gpu_ids, int *para
     return 0;
 }
 
+typedef struct {
+    bool pl_applied;
+    bool have_prev_mw;
+    U prev_mw;
+    bool clock_applied;
+    bool coff_touched;
+    bool mem_prepared;
+    bool mlock_applied;
+    bool moff_touched;
+    bool fan_touched;
+} AppliedState;
+
+static void rollback_gpu(const AppliedState *st) {
+    if (preview)
+        return;
+    if (!st->pl_applied && !st->clock_applied && !st->coff_touched &&
+        !st->mem_prepared && !st->mlock_applied && !st->moff_touched && !st->fan_touched)
+        return;
+    if (st->fan_touched)
+        (void)reset_gpu_fan_speed(gpu);
+    bool coff_cleared = true;
+    if (st->coff_touched && clear_offset(0))
+        coff_cleared = false;
+    bool moff_cleared = true;
+    if (st->moff_touched && clear_offset(2))
+        moff_cleared = false;
+    if (st->clock_applied) {
+        if (coff_cleared)
+            (void)clock_limit(false, 0, 0);
+        else
+            fputs("Rollback skipped core clock unlock because core offset clear failed.\n", stderr);
+    }
+    bool mlock_unlocked = true;
+    if (st->mlock_applied) {
+        if (moff_cleared) {
+            if (clock_limit(true, 0, 0))
+                mlock_unlocked = false;
+        } else {
+            mlock_unlocked = false;
+            fputs("Rollback skipped memory clock unlock because memory offset clear failed.\n",
+                  stderr);
+        }
+    }
+    if (st->mem_prepared) {
+        if (mlock_unlocked) {
+            if (restore())
+                fprintf(stderr, "Recovery pending: %s\n", journal);
+        } else if (has_journal()) {
+            fprintf(stderr, "Recovery pending: %s (memory clock remains locked)\n", journal);
+        }
+    }
+    if (st->pl_applied) {
+        U restore_mw = 0;
+        if (st->have_prev_mw) {
+            restore_mw = st->prev_mw;
+        } else if (checked(DeviceGetPowerManagementDefaultLimit(gpu, &restore_mw),
+                           "Read default power")) {
+            restore_mw = 0;
+        }
+        if (restore_mw)
+            (void)checked(DeviceSetPowerManagementLimit(gpu, restore_mw), "Restore power");
+    }
+}
+
 static int execute_gpu(const Options *o, U gpu_index, int pidx) {
     int hrc = DeviceGetHandleByIndex_v2(gpu_index, &gpu);
     if (hrc) {
@@ -1638,61 +1737,84 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
         }
     }
 
+    AppliedState applied = {0};
     if (!preview) {
-        if (mw && checked(DeviceSetPowerManagementLimit(gpu, mw), "Set power")) {
-            release_lock();
-            return 1;
+        if (mw) {
+            if (DeviceGetPowerManagementLimit &&
+                DeviceGetPowerManagementLimit(gpu, &applied.prev_mw) == 0 && applied.prev_mw > 0)
+                applied.have_prev_mw = true;
+            if (checked(DeviceSetPowerManagementLimit(gpu, mw), "Set power")) {
+                release_lock();
+                return 1;
+            }
+            applied.pl_applied = true;
         }
         /* Apply core clock lock BEFORE core offset so live-loaded GPUs never spike into
            unstable unlocked boost points during OC application (prevents Xid 13/31). */
-        if (has_clock && clock_limit(false, (U)v_clock, (U)v_clock)) {
-            release_lock();
-            return 1;
+        if (has_clock) {
+            if (clock_limit(false, (U)v_clock, (U)v_clock)) {
+                rollback_gpu(&applied);
+                release_lock();
+                return 1;
+            }
+            applied.clock_applied = true;
         }
-        if (has_coff && offset(0, v_coff, true)) {
-            release_lock();
-            return 1;
+        if (has_coff) {
+            applied.coff_touched = true;
+            if (offset(0, v_coff, true)) {
+                rollback_gpu(&applied);
+                release_lock();
+                return 1;
+            }
         }
     }
     if (has_mlock) {
         U mem = (U)v_mlock;
         if (prepare_memory(mem)) {
+            rollback_gpu(&applied);
             release_lock();
             return 1;
         }
-        if (!preview && clock_limit(true, mem == 405 ? 100 : mem, mem)) {
-            if (restore())
-                fprintf(stderr, "Recovery pending: %s\n", journal);
-            release_lock();
-            return 1;
+        if (!preview) {
+            applied.mem_prepared = true;
+            if (clock_limit(true, mem == 405 ? 100 : mem, mem)) {
+                rollback_gpu(&applied);
+                release_lock();
+                return 1;
+            }
+            applied.mlock_applied = true;
         }
     }
     /* Apply memory clock offset AFTER memory clock lock so live-loaded GPUs do not
        briefly apply a positive offset onto unlocked stock memory P-states. */
-    if (!preview && has_moff && offset(2, v_moff, true)) {
-        if (has_mlock) {
-            (void)clock_limit(true, 0, 0);
-            if (restore())
-                fprintf(stderr, "Recovery pending: %s\n", journal);
+    if (!preview && has_moff) {
+        applied.moff_touched = true;
+        if (offset(2, v_moff, true)) {
+            rollback_gpu(&applied);
+            release_lock();
+            return 1;
         }
-        release_lock();
-        return 1;
     }
     if (fs && !preview) {
         if (fs->mode == FAN_FIXED) {
             stop_fan_daemon(uuid);
+            applied.fan_touched = true;
             if (set_gpu_fan_speed(gpu, fs->speed, false)) {
+                rollback_gpu(&applied);
                 release_lock();
                 return 1;
             }
         } else if (fs->mode == FAN_AUTO) {
             stop_fan_daemon(uuid);
             if (reset_gpu_fan_speed(gpu)) {
+                rollback_gpu(&applied);
                 release_lock();
                 return 1;
             }
         } else if (fs->mode == FAN_TARGET_TEMP) {
+            applied.fan_touched = true;
             if (start_fan_daemon(gpu_index, uuid, fs)) {
+                rollback_gpu(&applied);
                 release_lock();
                 return 1;
             }
