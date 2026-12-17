@@ -531,8 +531,10 @@ static int verify_range(int clock, int state, Domain d, const U *low, U high) {
     printf("Verified P%d %s %u..%u MHz\n", state, clock == 2 ? "memory" : "core", min, max);
     return 0;
 }
-static int prepare_memory(U mhz) {
+static int prepare_memory(U mhz, bool *pstate_modified) {
     /* Always resolve an earlier transaction before selecting the next slot. */
+    if (pstate_modified)
+        *pstate_modified = false;
     bool already_applied = false;
     if (resolve_record(mhz, &already_applied))
         return 1;
@@ -622,6 +624,8 @@ static int prepare_memory(U mhz) {
             fprintf(stderr, "Recovery pending: %s\n", journal);
         return 1;
     }
+    if (pstate_modified)
+        *pstate_modified = true;
     return 0;
 }
 static int clock_limit(bool mem, U min, U max) {
@@ -675,13 +679,16 @@ static int offset(int clock, int value, bool apply) {
     }
     return 0;
 }
-static int clear_offset(int clock) {
+static int clear_offset(int clock, bool allow_unsupported) {
     if (!DeviceGetClockOffsets || !DeviceSetClockOffsets)
-        return fail("Offset API unavailable.");
+        return allow_unsupported ? 0 : fail("Offset API unavailable.");
     int err = 0;
     for (int state = 0; state <= 2; state += 2) {
         Offset o = {(1u << 24) | sizeof(o), clock, state, 0, 0, 0};
-        if (checked(DeviceGetClockOffsets(gpu, &o), "Read offset")) {
+        int rc = DeviceGetClockOffsets(gpu, &o);
+        if (rc == 3 && allow_unsupported)
+            continue;
+        if (checked(rc, "Read offset")) {
             err = 1;
             continue;
         }
@@ -991,16 +998,38 @@ static int run_fan_daemon(int argc, char **argv) {
 
 static int reset(void) {
     int error = 0;
+    bool mlock_unlocked = true;
     if (!preview) {
         stop_fan_daemon(uuid);
         error |= reset_gpu_fan_speed(gpu);
         /* Clear clock offsets BEFORE unlocking clocks to avoid transient boost overshoot (Xid 13/31). */
-        error |= offset(0, 0, true);
-        error |= offset(2, 0, true);
-        error |= clock_limit(false, 0, 0);
-        error |= clock_limit(true, 0, 0);
+        bool coff_ok = clear_offset(0, true) == 0;
+        bool moff_ok = clear_offset(2, true) == 0;
+        if (!coff_ok) {
+            error = 1;
+            fputs("Reset skipped core clock unlock because core offset clear failed.\n", stderr);
+        } else {
+            error |= clock_limit(false, 0, 0);
+        }
+        if (!moff_ok) {
+            error = 1;
+            mlock_unlocked = false;
+            fputs("Reset skipped memory clock unlock because memory offset clear failed.\n",
+                  stderr);
+        } else if (clock_limit(true, 0, 0)) {
+            error = 1;
+            mlock_unlocked = false;
+        }
     }
-    error |= restore();
+    if (mlock_unlocked) {
+        if (restore()) {
+            error = 1;
+            if (!preview && has_journal())
+                fprintf(stderr, "Recovery pending: %s\n", journal);
+        }
+    } else if (has_journal()) {
+        fprintf(stderr, "Recovery pending: %s (memory clock remains locked)\n", journal);
+    }
     if (!preview) {
         U mw;
         if (checked(DeviceGetPowerManagementDefaultLimit(gpu, &mw), "Read default power"))
@@ -1628,10 +1657,10 @@ static void rollback_gpu(const AppliedState *st) {
     if (st->fan_touched)
         (void)reset_gpu_fan_speed(gpu);
     bool coff_cleared = true;
-    if (st->coff_touched && clear_offset(0))
+    if ((st->coff_touched || st->clock_applied) && clear_offset(0, !st->coff_touched))
         coff_cleared = false;
     bool moff_cleared = true;
-    if (st->moff_touched && clear_offset(2))
+    if ((st->moff_touched || st->mlock_applied) && clear_offset(2, !st->moff_touched))
         moff_cleared = false;
     if (st->clock_applied) {
         if (coff_cleared)
@@ -1650,7 +1679,7 @@ static void rollback_gpu(const AppliedState *st) {
                   stderr);
         }
     }
-    if (st->mem_prepared) {
+    if (st->mem_prepared || st->mlock_applied) {
         if (mlock_unlocked) {
             if (restore())
                 fprintf(stderr, "Recovery pending: %s\n", journal);
@@ -1770,13 +1799,14 @@ static int execute_gpu(const Options *o, U gpu_index, int pidx) {
     }
     if (has_mlock) {
         U mem = (U)v_mlock;
-        if (prepare_memory(mem)) {
+        bool pstate_modified = false;
+        if (prepare_memory(mem, &pstate_modified)) {
             rollback_gpu(&applied);
             release_lock();
             return 1;
         }
         if (!preview) {
-            applied.mem_prepared = true;
+            applied.mem_prepared = pstate_modified;
             if (clock_limit(true, mem == 405 ? 100 : mem, mem)) {
                 rollback_gpu(&applied);
                 release_lock();
